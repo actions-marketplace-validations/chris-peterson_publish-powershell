@@ -1,101 +1,106 @@
 #!/usr/bin/env pwsh
+
+param(
+    [Parameter(Mandatory)]
+    [string]
+    $ApiKey,
+
+    [Parameter()]
+    [switch]
+    $SkipValidation,
+
+    [Parameter()]
+    [switch]
+    $SkipPublish
+)
+
 $ErrorActionPreference = 'Stop'
 
-
-# ANSI color codes
-$AnsiReset   = "`e[0m"
-$AnsiVerbose = "`e[90m"   # Bright black (gray)
-$AnsiInfo    = "`e[36m"   # Cyan
-$AnsiSuccess = "`e[32m"   # Green
-
-# workaround for https://github.com/PowerShell/PSResourceGet/issues/1806
-Get-PSResourceRepository | Out-Null
+$Results = @()
 
 Get-ChildItem -Recurse -Filter '*.psd1' | ForEach-Object {
-    Write-Host "${AnsiReset}"
-    Write-Host "Processing '${AnsiInfo}$_${AnsiReset}'..."
-
     $Manifest   = Import-PowerShellDataFile -Path $_
     $ModuleDir  = $_.Directory
     $ModuleName = $_.Directory.Name
+    $Version    = $Manifest.ModuleVersion
+    $Status     = 'unknown'
 
-    # by design, [Test-ModuleManifest](https://github.com/PowerShell/PowerShell/blob/master/src/System.Management.Automation/engine/Modules/TestModuleManifestCommand.cs#L196)
-    # will fail if a required module is not installed.  since we have no way of anticipating what modules an author might require
-    # we load and install everything first
-    $RequiredModules = @()
-    if ($Manifest.RequiredModules) {
+    Write-Host "--- " -NoNewline
+    Write-Host "$ModuleName $Version" -ForegroundColor Cyan -NoNewline
+    Write-Host " ---"
+
+    if (-not $SkipValidation) {
         foreach ($Module in $Manifest.RequiredModules) {
-            if ($Module -is [string]) {
-                $RequiredModules += $Module
-            } elseif ($Module -is [hashtable]) {
-                $RequiredModules += $Module.ModuleName
+            $Name = if ($Module -is [string]) { $Module } else { $Module.ModuleName }
+            if (-not (Get-Module -ListAvailable -Name $Name)) {
+                Write-Host "  Installing required module '$Name'..." -ForegroundColor Yellow
+                Install-PSResource -Name $Name -Scope AllUsers -TrustRepository
             }
         }
-    }
-    foreach ($Module in $RequiredModules) {
-        if (-not (Get-InstalledPSResource -Name $Module -ErrorAction SilentlyContinue)) {
-            Write-Host "${AnsiVerbose}`tInstalling required module '${AnsiInfo}$Module${AnsiVerbose}'...${AnsiReset}"
-            Install-Module -Name $Module -Scope CurrentUser -Force
+        try {
+            Write-Host "  Validating manifest..." -ForegroundColor Gray
+            Test-ModuleManifest -Path $_ | Out-Null
+        } catch {
+            Write-Error "$_`nHint: use 'SkipValidation' to bypass manifest validation."
         }
     }
 
-    Write-Host "${AnsiReset}`tValidating '${AnsiInfo}$ModuleName${AnsiReset}' manifest..."
-    $Manifest = Test-ModuleManifest -Path $_
-
-    try {
-        $FormatEnumerationLimit = -1
-        $MaxLineLength = 120
-        $Manifest | Format-List | Out-String -Stream | ForEach-Object {
-            if ($_.Trim() -eq '') {
-                return
-            }
-            $Line = $_
-            $Index = $Line.IndexOf(':')
-            if ($Index -gt 0) {
-                $Value = $Line.Substring($Index + 1).Trim()
-                if ($Value -eq '' -or $Value -eq '{}'){
-                    return
-                }
-            }
-            if ($Line.Length -le $MaxLineLength) {
-                Write-Host "${AnsiVerbose}`t`t$Line${AnsiReset}"
-            } elseif ($Line.Contains(',')) {
-                $Index = $Line.IndexOf(':')
-                if ($Index -gt 0) {
-                    $Property = $Line.Substring(0, $Index + 1)
-                    $Value = $Line.Substring($Index + 1).TrimStart()
-                    Write-Host "${AnsiVerbose}`t`t$Property {${AnsiReset}"
-                    $Parts = $Value.TrimStart('{').TrimEnd('}').Split(',')
-                    $CurrentLine = ''
-                    foreach ($Part in $Parts) {
-                        $Trimmed = $Part.Trim()
-                        if ($CurrentLine.Length + $Trimmed.Length + 2 -gt $MaxLineLength) {
-                            Write-Host "${AnsiVerbose}`t`t`t$CurrentLine,${AnsiReset}"
-                            $CurrentLine = $Trimmed
-                        } else {
-                            if ($CurrentLine) {
-                                $CurrentLine += ', '
-                            }
-                            $CurrentLine += $Trimmed
-                        }
-                    }
-                    if ($CurrentLine) {
-                        Write-Host "${AnsiVerbose}`t`t`t$CurrentLine${AnsiReset}"
-                    }
-                    Write-Host "${AnsiVerbose}`t`t}${AnsiReset}"
-                } else {
-                    Write-Host "${AnsiVerbose}`t`t$Line${AnsiReset}"
-                }
-            }
+    if ($SkipPublish) {
+        Write-Host "  Publish skipped" -ForegroundColor Yellow
+        $Status = 'skipped'
+    } else {
+        try {
+            Write-Host "  Publishing..." -ForegroundColor Gray
+            Publish-PSResource -ApiKey $ApiKey -Path $ModuleDir
+            Write-Host "  Published successfully" -ForegroundColor Green
+            $Status = 'published'
+        } catch {
+            Write-Error "$_`nHint: use 'SkipPublish' to test without publishing."
         }
     }
-    catch {
-        Write-Warning "`tError formatting manifest: $_"
-        Write-Warning "Please open a bug report at https://github.com/chris-peterson/publish-powershell-modules/issues"
+
+    $Results += [PSCustomObject]@{
+        Name    = $ModuleName
+        Version = $Version
+        Status  = $Status
+    }
+}
+
+Write-Host ""
+foreach ($r in $Results) {
+    $color = switch ($r.Status) { 'published' { 'Green' } 'skipped' { 'Yellow' } default { 'Red' } }
+    $icon  = switch ($r.Status) { 'published' { '✅' } 'skipped' { '⏭️' } default { '❓' } }
+    Write-Host "$icon " -NoNewline
+    Write-Host "$($r.Name) $($r.Version)" -ForegroundColor White -NoNewline
+    Write-Host " ($($r.Status))" -ForegroundColor $color
+}
+
+if ($env:GITHUB_STEP_SUMMARY) {
+    $md = ""
+    $Published = $Results | Where-Object { $_.Status -eq 'published' }
+    $Other     = $Results | Where-Object { $_.Status -ne 'published' }
+
+    if ($Published) {
+        $md += "## Published Modules`n`n"
+        $md += "| Module | Version |`n"
+        $md += "| --- | --- |`n"
+        foreach ($r in $Published) {
+            $link = "[$($r.Name)](https://www.powershellgallery.com/packages/$($r.Name)/$($r.Version))"
+            $md += "| $link | $($r.Version) |`n"
+        }
     }
 
-    Write-Host "${AnsiReset}`tPublishing '${AnsiInfo}$ModuleName${AnsiReset}' to $($(Get-PSResourceRepository).Uri.AbsoluteUri)${AnsiReset}"
-    Publish-PSResource -ApiKey $env:INPUT_APIKEY -Path $ModuleDir
+    if ($Other) {
+        $md += "`n## Other Modules`n`n"
+        $md += "| Module | Version | Status |`n"
+        $md += "| --- | --- | --- |`n"
+        foreach ($r in $Other) {
+            $icon = switch ($r.Status) { 'skipped' { '⏭️' } default { '❓' } }
+            $md += "| $($r.Name) | $($r.Version) | $icon $($r.Status) |`n"
+        }
+    }
 
-    Write-Host "${AnsiSuccess}`✅ Published https://$($(Get-PSResourceRepository).Uri.Host)/packages/$ModuleName${AnsiReset}"
+    if ($md) {
+        $md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+    }
 }
